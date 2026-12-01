@@ -28,5 +28,15 @@ Note: the Pi must have a default route/link up for multicast; if sending fails w
 - Tile Pis: unchanged command (`-vf "crop=640:360:X:Y,format=rgb565le"`, `-buffer_size 8192000`, `sysctl net.core.rmem_max=26214400`).
 - Tile Pis' receive URL stays `udp://239.0.1.23:1234`.
 - Pull the repo, run `setup.sh`, `install_services.sh`, reboot, run `verify.sh`.
+
+- Networking on the Pi2s
+- On the Pi 2 (the first tile), the same with its own address:
+
+bash
+sudo nmcli con mod "Wired connection 1" ipv4.method manual \
+  ipv4.addresses 10.0.0.51/24 ipv4.gateway 10.0.0.1
+sudo nmcli con up "Wired connection 1"
+
+Give the other tiles .52, .53, .54. The gateway 10.0.0.1 doesn't need to exist.
 - Snapshots go to `<repo>/snapshots` - clear it periodically (disk). 
 - Keep the Close trigger as the safe default; OK sign depends on your retrained model.

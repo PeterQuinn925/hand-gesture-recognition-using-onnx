@@ -1,0 +1,13 @@
+[Unit]
+Description=Print new snapshots then delete them
+After=gesture.service
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/hand-gesture-recognition-using-onnx
+ExecStart=/bin/bash /home/pi/hand-gesture-recognition-using-onnx/deploy/print_watcher.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

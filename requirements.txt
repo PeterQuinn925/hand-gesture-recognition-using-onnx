@@ -6,3 +6,4 @@ tf2onnx >= 1.12.0
 simple-onnx-processing-tools >= 1.0.54
 pillow 
 python-escpos
+libusb-1.0-0

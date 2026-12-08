@@ -11,7 +11,6 @@ ExecStart=/home/pi/hand-gesture-recognition-using-onnx/.venv/bin/python app.py -
 Restart=always
 RestartSec=5
 Environment=OPENCV_FFMPEG_LOGLEVEL=16
-Environment=OPENCV_FFMPEG_CAPTURE_OPTIONS=fflags;nobuffer|flags;low_delay|probesize;32768|analyzeduration;0
 Nice=10
 CPUAffinity=2 3
 

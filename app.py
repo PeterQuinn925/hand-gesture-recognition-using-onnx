@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import signal
+import socket
 import argparse
 import itertools
 from math import degrees
@@ -31,8 +32,36 @@ from model import PointHistoryClassifier
 HAND_SIGN_CONFIDENCE_THRESHOLD = 0.85
 
 # Closed-fist snapshot trigger settings.
+HIT_WINDOW_SECONDS = 1.5      # gesture hits are counted inside this sliding window
+HITS_REQUIRED = 3             # hits needed inside the window (tolerates flicker at low fps)
+OK_CONFIDENCE_THRESHOLD = 0.75  # OK is harder to classify than a fist, so slightly lower
+SIGNAL_ADDR = ("239.0.1.24", 1236)  # tiles listen here for the capture flash
 HOLD_FRAMES_REQUIRED = 6      # consecutive frames the fist must be held before triggering
 COOLDOWN_SECONDS = 3.0        # ignore new triggers for this long after a snapshot
+class Profiler:
+    """--profile: prints average ms spent per pipeline stage."""
+    def __init__(self, enabled):
+        self.enabled, self.acc, self.n, self.t = enabled, {}, 0, 0.0
+    def start(self):
+        if self.enabled:
+            self.t = time.perf_counter()
+    def mark(self, name):
+        if self.enabled:
+            now = time.perf_counter()
+            self.acc[name] = self.acc.get(name, 0.0) + (now - self.t)
+            self.t = now
+    def end(self):
+        if not self.enabled:
+            return
+        self.mark('rest')
+        self.n += 1
+        if self.n % 60 == 0:
+            total = sum(self.acc.values()) / self.n * 1000
+            parts = "  ".join(f"{k}={v / self.n * 1000:.0f}ms" for k, v in self.acc.items())
+            print(f"[profile] {1000 / total:.1f} fps | {parts}", flush=True)
+            self.acc, self.n = {}, 0
+
+
 class LatestFrameReader:
     """Reads the source continuously in a background thread and keeps only the
     newest frame, so a slow main loop never builds up a backlog (lag)."""
@@ -137,6 +166,15 @@ def get_args():
         default=0,
         help='Deprecated, no effect (a background reader now always uses the newest frame).',
     )
+    parser.add_argument('--profile', action='store_true',
+                        help='Print per-stage timing (ms) every 60 frames.')
+    parser.add_argument('--log_scores', action='store_true',
+                        help='Print the classifier label/confidence for each hand (tuning).')
+    parser.add_argument('--ok_threshold', type=float, default=OK_CONFIDENCE_THRESHOLD)
+    parser.add_argument('--close_threshold', type=float, default=HAND_SIGN_CONFIDENCE_THRESHOLD)
+    parser.add_argument('--hits', type=int, default=HITS_REQUIRED,
+                        help='Gesture hits needed inside --window seconds.')
+    parser.add_argument('--window', type=float, default=HIT_WINDOW_SECONDS)
     parser.add_argument(
         '--headless',
         action='store_true',
@@ -240,10 +278,18 @@ def main():
         if "OK" in keypoint_classifier_labels
         else None
     )
-    close_hold_count = 0
+    close_hits = deque()
+    ok_hits = deque()
     close_last_trigger_time = 0.0
-    ok_hold_count = 0
     ok_last_trigger_time = 0.0
+    prof = Profiler(args.profile)
+    sig_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sig_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+    def notify(kind):
+        try:
+            sig_sock.sendto(kind.encode(), SIGNAL_ADDR)
+        except OSError as e:
+            print(f'[warn] capture signal not sent: {e}', flush=True)
 
     # FPS計測モジュール ########################################################
     cvFpsCalc = CvFpsCalc(buffer_len=10)
@@ -278,6 +324,7 @@ def main():
 
     while True:
         fps = cvFpsCalc.get()
+        prof.start()
 
         # キー処理(ESC：終了) #################################################
         if stop_requested['v']:
@@ -292,6 +339,7 @@ def main():
         if got is None:
             continue   # no new frame yet (stream down?) - reader is reconnecting
         image, last_seq = got
+        prof.mark('wait')
         image = image.copy()
         cap_height, cap_width = image.shape[:2]   # use real frame size
         wh_ratio = cap_width / cap_height
@@ -302,7 +350,9 @@ def main():
 
         # ============================================================= PalmDetection
         # ハンドディテクション - シングルバッチ処理
+        prof.mark('prep')
         hands = palm_detection(image)
+        prof.mark('palm')
         # hand: sqn_rr_size, rotation, sqn_rr_center_x, sqn_rr_center_y
 
         rects = []
@@ -453,6 +503,7 @@ def main():
                 images=cropted_rotated_hands_images,
                 rects=rects,
             )
+            prof.mark('landmark')
 
             if len(hand_landmarks) > 0:
                 # Draw
@@ -553,6 +604,7 @@ def main():
                 hand_sign_ids, hand_sign_confidences = keypoint_classifier(
                     np.asarray(pre_processed_landmarks, dtype=np.float32)
                 )
+                prof.mark('classify')
                 fist_seen_this_frame = False
                 ok_seen_this_frame = False
                 for (trackid, x1y1), landmark, hand_sign_id, hand_sign_confidence in zip(
@@ -564,7 +616,10 @@ def main():
                         point_history[trackid].append(list(landmark[8])) # 人差指座標
                     else:
                         point_history[trackid].append([0, 0])
-                    confident = hand_sign_confidence >= HAND_SIGN_CONFIDENCE_THRESHOLD
+                    if args.log_scores:
+                        print(f"[score] {keypoint_classifier_labels[hand_sign_id] if 0 <= hand_sign_id < len(keypoint_classifier_labels) else hand_sign_id} {float(hand_sign_confidence):.2f}", flush=True)
+                    thr = args.ok_threshold if (ok_label_id is not None and hand_sign_id == ok_label_id) else args.close_threshold
+                    confident = hand_sign_confidence >= thr
                     hand_sign_text = (
                         keypoint_classifier_labels[hand_sign_id]
                         if 0 <= hand_sign_id < len(keypoint_classifier_labels) and confident
@@ -585,32 +640,30 @@ def main():
                         "",
                     )
 
-                # 拳(Close)保持時間 + クールダウン判定 ####################
+                # Gesture trigger: N hits inside a sliding time window ##########
                 now = time.time()
+                for hits, seen in ((close_hits, fist_seen_this_frame), (ok_hits, ok_seen_this_frame)):
+                    if seen:
+                        hits.append(now)
+                    while hits and now - hits[0] > args.window:
+                        hits.popleft()
+
                 close_in_cooldown = (now - close_last_trigger_time) < COOLDOWN_SECONDS
-                if fist_seen_this_frame and not close_in_cooldown:
-                    close_hold_count += 1
-                else:
-                    close_hold_count = 0
-                if close_hold_count >= HOLD_FRAMES_REQUIRED and not close_in_cooldown:
+                ok_in_cooldown = (now - ok_last_trigger_time) < COOLDOWN_SECONDS
+                if len(close_hits) >= args.hits and not close_in_cooldown and not ok_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_close_{int(now)}.png"
                     cv.imwrite(str(filename), image)
-                    print(f"Closed fist detected -> saved {filename}")
-                    close_last_trigger_time = now
-                    close_hold_count = 0
-
-                # OKサイン保持時間 + クールダウン判定 #####################
-                ok_in_cooldown = (now - ok_last_trigger_time) < COOLDOWN_SECONDS
-                if ok_seen_this_frame and not ok_in_cooldown:
-                    ok_hold_count += 1
-                else:
-                    ok_hold_count = 0
-                if ok_hold_count >= HOLD_FRAMES_REQUIRED and not ok_in_cooldown:
+                    print(f"Closed fist detected -> saved {filename}", flush=True)
+                    notify("SNAP")
+                    close_last_trigger_time = ok_last_trigger_time = now
+                    close_hits.clear(); ok_hits.clear()
+                elif len(ok_hits) >= args.hits and not ok_in_cooldown and not close_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_ok_{int(now)}.png"
                     cv.imwrite(str(filename), image)
-                    print(f"OK sign detected -> saved {filename}")
-                    ok_last_trigger_time = now
-                    ok_hold_count = 0
+                    print(f"OK sign detected -> saved {filename}", flush=True)
+                    notify("SNAP")
+                    close_last_trigger_time = ok_last_trigger_time = now
+                    close_hits.clear(); ok_hits.clear()
 
                 """
                 人差し指の軌跡が表示上に残り続けるのを割けるため
@@ -689,6 +742,7 @@ def main():
         # 画面反映 #############################################################
         if not args.headless:
             cv.imshow('Hand Gesture Recognition', debug_image)
+        prof.end()
 
     if cap:
         reader.stop()

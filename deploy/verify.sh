@@ -10,7 +10,7 @@ sudo timeout 5 tcpdump -ni lo -c 5 udp port 1235 2>&1 | tail -6
 echo "== Can OpenCV decode the loopback stream?"
 .venv/bin/python - <<'PY'
 import cv2, time
-cap = cv2.VideoCapture("udp://127.0.0.1:1235?overrun_nonfatal=1&fifo_size=5000000", cv2.CAP_FFMPEG)
+cap = cv2.VideoCapture("udp://127.0.0.1:1235?overrun_nonfatal=1&fifo_size=2000", cv2.CAP_FFMPEG)
 t=time.time(); n=0
 while time.time()-t<5:
     ok,f=cap.read()

@@ -7,10 +7,11 @@ Wants=vidwall-sender.service
 User=pi
 WorkingDirectory=/home/pi/hand-gesture-recognition-using-onnx
 ExecStartPre=/bin/sleep 8
-ExecStart=/home/pi/hand-gesture-recognition-using-onnx/.venv/bin/python app.py --headless --stream_url "udp://127.0.0.1:1235?overrun_nonfatal=1&fifo_size=5000000"
+ExecStart=/home/pi/hand-gesture-recognition-using-onnx/.venv/bin/python app.py --headless --stream_url "udp://127.0.0.1:1235?overrun_nonfatal=1&fifo_size=2000"
 Restart=always
 RestartSec=5
 Environment=OPENCV_FFMPEG_LOGLEVEL=16
+Environment=OPENCV_FFMPEG_CAPTURE_OPTIONS=fflags;nobuffer|flags;low_delay|probesize;32768|analyzeduration;0
 Nice=10
 
 [Install]

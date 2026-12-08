@@ -166,6 +166,8 @@ def get_args():
         default=0,
         help='Deprecated, no effect (a background reader now always uses the newest frame).',
     )
+    parser.add_argument('--max_fps', type=float, default=0,
+                        help='Cap processing rate (0 = unlimited). Lower = cooler Pi.')
     parser.add_argument('--profile', action='store_true',
                         help='Print per-stage timing (ms) every 60 frames.')
     parser.add_argument('--log_scores', action='store_true',
@@ -321,8 +323,15 @@ def main():
     prev_number = -1
     image = None
     fail_count = 0
+    last_iter = time.perf_counter()
 
     while True:
+        if args.max_fps > 0:
+            min_dt = 1.0 / args.max_fps
+            dt = time.perf_counter() - last_iter
+            if dt < min_dt:
+                time.sleep(min_dt - dt)
+            last_iter = time.perf_counter()
         fps = cvFpsCalc.get()
         prof.start()
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Flash the screen when a snapshot is taken
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+SupplementaryGroups=video
+ExecStart=/usr/bin/python3 /home/pi/tile_flash.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

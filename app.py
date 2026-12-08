@@ -7,6 +7,8 @@ import sys
 import time
 import signal
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import itertools
 from math import degrees
@@ -38,6 +40,62 @@ OK_CONFIDENCE_THRESHOLD = 0.75  # OK is harder to classify than a fist, so sligh
 SIGNAL_ADDR = ("239.0.1.24", 1236)  # tiles listen here for the capture flash
 HOLD_FRAMES_REQUIRED = 6      # consecutive frames the fist must be held before triggering
 COOLDOWN_SECONDS = 3.0        # ignore new triggers for this long after a snapshot
+class PreviewServer:
+    """--preview_port N: serves the annotated video as MJPEG at http://<pi-ip>:N/
+    so you can watch what the app sees from a browser on another computer.
+    JPEGs are only encoded while someone is watching."""
+
+    def __init__(self, port, width=640):
+        self.jpg, self.clients, self.width = None, 0, width
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if not self.path.startswith('/stream'):
+                    body = (b'<html><body style="margin:0;background:#111">'
+                            b'<img src="/stream.mjpg" style="width:100%;max-width:900px">'
+                            b'</body></html>')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=frame')
+                self.end_headers()
+                outer.clients += 1
+                try:
+                    while True:
+                        jpg = outer.jpg
+                        if jpg:
+                            self.wfile.write(b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                                             + str(len(jpg)).encode() + b'\r\n\r\n' + jpg + b'\r\n')
+                        time.sleep(0.2)
+                except OSError:
+                    pass
+                finally:
+                    outer.clients -= 1
+
+        self.server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        print(f"[preview] open http://<pi-ip>:{port}/ in a browser", flush=True)
+
+    def update(self, frame):
+        if self.clients <= 0:
+            return
+        h, w = frame.shape[:2]
+        if w > self.width:
+            frame = cv.resize(frame, (self.width, int(h * self.width / w)))
+        ok, buf = cv.imencode('.jpg', frame, [cv.IMWRITE_JPEG_QUALITY, 70])
+        if ok:
+            self.jpg = buf.tobytes()
+
+
 class Profiler:
     """--profile: prints average ms spent per pipeline stage."""
     def __init__(self, enabled):
@@ -166,6 +224,8 @@ def get_args():
         default=0,
         help='Deprecated, no effect (a background reader now always uses the newest frame).',
     )
+    parser.add_argument('--preview_port', type=int, default=0,
+                        help='Serve a live annotated preview at http://<pi-ip>:PORT/ (works headless).')
     parser.add_argument('--max_fps', type=float, default=0,
                         help='Cap processing rate (0 = unlimited). Lower = cooler Pi.')
     parser.add_argument('--profile', action='store_true',
@@ -285,6 +345,7 @@ def main():
     close_last_trigger_time = 0.0
     ok_last_trigger_time = 0.0
     prof = Profiler(args.profile)
+    preview = PreviewServer(args.preview_port) if args.preview_port else None
     sig_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sig_sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
     def notify(kind):
@@ -751,6 +812,8 @@ def main():
         # 画面反映 #############################################################
         if not args.headless:
             cv.imshow('Hand Gesture Recognition', debug_image)
+        if preview:
+            preview.update(debug_image)
         prof.end()
 
     if cap:

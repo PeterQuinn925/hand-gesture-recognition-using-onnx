@@ -229,6 +229,12 @@ def get_args():
         default=0,
         help='Deprecated, no effect (a background reader now always uses the newest frame).',
     )
+    parser.add_argument('--ort_threads', type=int, default=0,
+                        help='Limit ONNX Runtime threads per model (0 = library default). '
+                             'Try 2 or 3 if palm= in --profile is slow.')
+    parser.add_argument('--rearm', type=float, default=2.5,
+                        help='After a snapshot, the gesture must disappear for this many '
+                             'seconds before another can fire (0 = off: re-fire every cooldown).')
     parser.add_argument('--preview_port', type=int, default=0,
                         help='Serve a live annotated preview at http://<pi-ip>:PORT/ (works headless).')
     parser.add_argument('--max_fps', type=float, default=0,
@@ -278,6 +284,18 @@ def main():
         [9,13],[13,14],[14,15],[15,16],
         [13,17],[17,18],[18,19],[19,20],[0,17],
     ]
+
+    if args.ort_threads > 0:
+        import onnxruntime as _ort
+        _orig_so = _ort.SessionOptions
+        def _limited_so(*a, **k):
+            so = _orig_so(*a, **k)
+            so.intra_op_num_threads = args.ort_threads
+            so.inter_op_num_threads = 1
+            so.add_session_config_entry('session.intra_op.allow_spinning', '0')
+            return so
+        _ort.SessionOptions = _limited_so
+        print(f"[info] ONNX Runtime limited to {args.ort_threads} thread(s) per model", flush=True)
 
     # Camera setup ###########################################################
     def open_capture():
@@ -346,6 +364,8 @@ def main():
         else None
     )
     last_saved = '-'
+    armed = True
+    last_gesture_seen = 0.0
     close_hits = deque()
     ok_hits = deque()
     close_last_trigger_time = 0.0
@@ -724,9 +744,14 @@ def main():
                     while hits and now - hits[0] > args.window:
                         hits.popleft()
 
+                if fist_seen_this_frame or ok_seen_this_frame:
+                    if args.rearm <= 0 or (now - last_gesture_seen) > args.rearm:
+                        armed = True          # gesture was gone for a while: fresh gesture
+                    last_gesture_seen = now
+
                 close_in_cooldown = (now - close_last_trigger_time) < COOLDOWN_SECONDS
                 ok_in_cooldown = (now - ok_last_trigger_time) < COOLDOWN_SECONDS
-                if len(close_hits) >= args.hits and not close_in_cooldown and not ok_in_cooldown:
+                if armed and len(close_hits) >= args.hits and not close_in_cooldown and not ok_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_close_{int(now)}.png"
                     if cv.imwrite(str(filename), image):
                         print(f"Closed fist detected -> saved {filename}", flush=True)
@@ -736,7 +761,8 @@ def main():
                     notify("SNAP")
                     close_last_trigger_time = ok_last_trigger_time = now
                     close_hits.clear(); ok_hits.clear()
-                elif len(ok_hits) >= args.hits and not ok_in_cooldown and not close_in_cooldown:
+                    armed = args.rearm <= 0
+                elif armed and len(ok_hits) >= args.hits and not ok_in_cooldown and not close_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_ok_{int(now)}.png"
                     if cv.imwrite(str(filename), image):
                         print(f"OK sign detected -> saved {filename}", flush=True)
@@ -746,6 +772,7 @@ def main():
                     notify("SNAP")
                     close_last_trigger_time = ok_last_trigger_time = now
                     close_hits.clear(); ok_hits.clear()
+                    armed = args.rearm <= 0
 
                 """
                 人差し指の軌跡が表示上に残り続けるのを割けるため
@@ -828,7 +855,7 @@ def main():
         _n_cl = sum(1 for t in close_hits if _t - t <= args.window)
         _cd = COOLDOWN_SECONDS - (_t - max(close_last_trigger_time, ok_last_trigger_time))
         _status = (f"OK {_n_ok}/{args.hits}  FIST {_n_cl}/{args.hits}  "
-                   + (f"COOLDOWN {_cd:.0f}s" if _cd > 0 else "ready")
+                   + (f"COOLDOWN {_cd:.0f}s" if _cd > 0 else ("ready" if armed else "lower hand to re-arm"))
                    + f"  last: {last_saved}")
         cv.putText(debug_image, _status, (10, cap_height - 10),
                    cv.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv.LINE_AA)

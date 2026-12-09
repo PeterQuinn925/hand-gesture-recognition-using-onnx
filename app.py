@@ -143,8 +143,13 @@ class LatestFrameReader:
                     self.cond.notify_all()
                 continue
             fails += 1
-            if fails == 1 or fails % 30 == 0:
-                print(f"[warn] no frame (x{fails}); reopening source...", flush=True)
+            if self.cap.isOpened() and fails < 20:
+                # A few failed reads are normal right after joining a stream
+                # mid-GOP (decoder waits for the next keyframe). Keep waiting.
+                time.sleep(0.05)
+                continue
+            print(f"[warn] no frame after {fails} tries; reopening source...", flush=True)
+            fails = 0
             self.cap.release()
             time.sleep(2.0)
             if self.running:
@@ -340,6 +345,7 @@ def main():
         if "OK" in keypoint_classifier_labels
         else None
     )
+    last_saved = '-'
     close_hits = deque()
     ok_hits = deque()
     close_last_trigger_time = 0.0
@@ -722,15 +728,21 @@ def main():
                 ok_in_cooldown = (now - ok_last_trigger_time) < COOLDOWN_SECONDS
                 if len(close_hits) >= args.hits and not close_in_cooldown and not ok_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_close_{int(now)}.png"
-                    cv.imwrite(str(filename), image)
-                    print(f"Closed fist detected -> saved {filename}", flush=True)
+                    if cv.imwrite(str(filename), image):
+                        print(f"Closed fist detected -> saved {filename}", flush=True)
+                        last_saved = filename.name
+                    else:
+                        print(f"[ERROR] could not write {filename} (disk full? folder not writable?)", flush=True)
                     notify("SNAP")
                     close_last_trigger_time = ok_last_trigger_time = now
                     close_hits.clear(); ok_hits.clear()
                 elif len(ok_hits) >= args.hits and not ok_in_cooldown and not close_in_cooldown:
                     filename = OUTPUT_DIR / f"snapshot_ok_{int(now)}.png"
-                    cv.imwrite(str(filename), image)
-                    print(f"OK sign detected -> saved {filename}", flush=True)
+                    if cv.imwrite(str(filename), image):
+                        print(f"OK sign detected -> saved {filename}", flush=True)
+                        last_saved = filename.name
+                    else:
+                        print(f"[ERROR] could not write {filename} (disk full? folder not writable?)", flush=True)
                     notify("SNAP")
                     close_last_trigger_time = ok_last_trigger_time = now
                     close_hits.clear(); ok_hits.clear()
@@ -810,6 +822,18 @@ def main():
         debug_image = draw_info(debug_image, fps, mode, number, auto)
 
         # 画面反映 #############################################################
+        # Trigger-state overlay (shows in the preview): how close are we to firing?
+        _t = time.time()
+        _n_ok = sum(1 for t in ok_hits if _t - t <= args.window)
+        _n_cl = sum(1 for t in close_hits if _t - t <= args.window)
+        _cd = COOLDOWN_SECONDS - (_t - max(close_last_trigger_time, ok_last_trigger_time))
+        _status = (f"OK {_n_ok}/{args.hits}  FIST {_n_cl}/{args.hits}  "
+                   + (f"COOLDOWN {_cd:.0f}s" if _cd > 0 else "ready")
+                   + f"  last: {last_saved}")
+        cv.putText(debug_image, _status, (10, cap_height - 10),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv.LINE_AA)
+        cv.putText(debug_image, _status, (10, cap_height - 10),
+                   cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv.LINE_AA)
         if not args.headless:
             cv.imshow('Hand Gesture Recognition', debug_image)
         if preview:
